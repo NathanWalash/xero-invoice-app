@@ -3,6 +3,8 @@
 namespace App\Http\Controllers;
 
 use App\Services\XeroService;
+use App\Models\Client;
+use App\Models\XeroInvoice;
 use Illuminate\Contracts\View\View;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -19,7 +21,7 @@ class XeroController extends Controller
     public function index(Request $request): View
     {
         $isConnected = Session::has('xero.access_token') && Session::has('xero.tenant_id');
-        return view('xero', [
+        return view('home', [
             'isConnected' => $isConnected,
         ]);
     }
@@ -61,7 +63,7 @@ class XeroController extends Controller
             Session::put('xero.id_token', $tokenSet['id_token'] ?? null);
             Session::put('xero.tenant_id', $tenant['tenantId']);
 
-            return redirect()->route('xero.invoices');
+            return redirect()->route('xero.debug');
         } catch (\GuzzleHttp\Exception\RequestException $e) {
             $message = $e->getMessage();
             if ($e->hasResponse()) {
@@ -73,6 +75,32 @@ class XeroController extends Controller
             Log::error('Xero OAuth callback error: ' . $e->getMessage(), ['exception' => $e]);
             return redirect()->route('home')->with('xero_error', 'OAuth error: ' . $e->getMessage());
         }
+    }
+
+    public function debug(): View|RedirectResponse
+    {
+        $isConnected = Session::has('xero.access_token') && Session::has('xero.tenant_id');
+        if (!$isConnected) {
+            return redirect()->route('home')->with('xero_error', 'Not connected to Xero.');
+        }
+
+        return view('xero-debug', [
+            'tenantId' => Session::get('xero.tenant_id'),
+            'expiresAt' => Session::get('xero.expires_at'),
+            'scopes' => $this->xeroService->getScopes(),
+        ]);
+    }
+
+    public function disconnect(): RedirectResponse
+    {
+        Session::forget([
+            'xero.access_token',
+            'xero.refresh_token',
+            'xero.expires_at',
+            'xero.id_token',
+            'xero.tenant_id',
+        ]);
+        return redirect()->route('home')->with('status', 'Disconnected from Xero.');
     }
 
     public function invoices(Request $request): View|RedirectResponse
@@ -87,23 +115,39 @@ class XeroController extends Controller
 
             $api = $this->xeroService->buildAccountingApi($accessToken);
 
-            // Keep it small for demo: last 20 by Date desc
-            $where = null;
+            // Filters
+            $statuses = $request->input('statuses');
+            if (is_array($statuses) && !empty($statuses)) {
+                $statusExpr = '(' . implode(' || ', array_map(fn($s) => 'Status=="' . addslashes($s) . '"', $statuses)) . ')';
+            } else {
+                $statusExpr = null; // no status filter means all statuses
+            }
+
+            // Date filter (start date), default last 12 months
+            $start = $request->date('start_date') ?: now()->subMonths(12);
+            $start = \Carbon\Carbon::parse($start)->startOfDay();
+            $whereDate = sprintf('Date >= DateTime(%d,%d,%d)', $start->year, $start->month, $start->day);
+
+            $where = $whereDate;
+            if ($statusExpr) {
+                $where .= ' && ' . $statusExpr;
+            }
+
             $order = 'Date DESC';
-            $page = 1;
+            $page = max(1, (int) $request->integer('page', 1));
             $includeArchived = false;
             $createdByMyApp = null;
             $unitdp = null;
 
             $result = $api->getInvoices(
                 $tenantId,
-                null, // if_modified_since
+                null,
                 $where,
                 $order,
-                null, // ids
-                null, // invoice_numbers
-                null, // contact_ids
-                null, // statuses
+                null,
+                null,
+                null,
+                null,
                 $page,
                 $includeArchived,
                 $createdByMyApp,
@@ -112,9 +156,29 @@ class XeroController extends Controller
 
             $invoices = $result->getInvoices();
 
+            // Best-effort pagination info
+            $pagination = null;
+            if (method_exists($result, 'getPagination') && $result->getPagination()) {
+                $p = $result->getPagination();
+                $pagination = [
+                    'page' => method_exists($p, 'getPage') ? $p->getPage() : $page,
+                    'page_size' => method_exists($p, 'getPageSize') ? $p->getPageSize() : null,
+                    'page_count' => method_exists($p, 'getPageCount') ? $p->getPageCount() : null,
+                    'item_count' => method_exists($p, 'getItemCount') ? $p->getItemCount() : null,
+                ];
+            } else {
+                $pagination = [ 'page' => $page ];
+            }
+
             return view('xero', [
                 'isConnected' => true,
                 'invoices' => $invoices,
+                'filters' => [
+                    'statuses' => $statuses ?? [],
+                    'start_date' => $start->toDateString(),
+                    'page' => $page,
+                ],
+                'pagination' => $pagination,
             ]);
         } catch (\Throwable $e) {
             Log::error('Xero invoices error: ' . $e->getMessage(), ['exception' => $e]);
@@ -123,6 +187,97 @@ class XeroController extends Controller
                 'invoices' => [],
                 'error' => $e->getMessage(),
             ]);
+        }
+    }
+
+    public function importLast12Months(Request $request): RedirectResponse
+    {
+        // Always import all statuses for last 12 months and replace the local snapshot
+        $replace = true;
+
+        try {
+            $this->xeroService->ensureAccessToken();
+            $accessToken = Session::get('xero.access_token');
+            $tenantId = Session::get('xero.tenant_id');
+            if (!$accessToken || !$tenantId) {
+                return redirect()->route('home')->with('xero_error', 'Not connected to Xero.');
+            }
+
+            $api = $this->xeroService->buildAccountingApi($accessToken);
+
+            $start = now()->subMonths(12)->startOfDay();
+            $where = sprintf('Date >= DateTime(%d,%d,%d)', $start->year, $start->month, $start->day);
+
+            if ($replace) {
+                // Wipe local data in window before reimport
+                XeroInvoice::where('invoice_date', '>=', $start->toDateString())->delete();
+            }
+
+            $page = 1;
+            $totalImported = 0;
+
+            do {
+                $result = $api->getInvoices(
+                    $tenantId,
+                    null,
+                    $where,
+                    'Date DESC',
+                    null,
+                    null,
+                    null,
+                    null,
+                    $page,
+                    false,
+                    null,
+                    null
+                );
+
+                $invoices = $result->getInvoices();
+                $count = is_array($invoices) ? count($invoices) : 0;
+                if ($count === 0) {
+                    break;
+                }
+
+                foreach ($invoices as $inv) {
+                    $contact = $inv->getContact();
+                    $contactId = (string) $contact->getContactId();
+                    $contactName = (string) $contact->getName();
+                    $client = Client::firstOrCreate(
+                        ['xero_contact_id' => $contactId],
+                        ['name' => $contactName]
+                    );
+
+                    XeroInvoice::updateOrCreate(
+                        ['xero_invoice_id' => (string) $inv->getInvoiceId()],
+                        [
+                            'client_id' => $client->id,
+                            'invoice_number' => $inv->getInvoiceNumber(),
+                            'invoice_date' => optional($inv->getDateAsDate())?->format('Y-m-d'),
+                            'subtotal' => (float) $inv->getSubTotal(),
+                            'status' => $inv->getStatus(),
+                            'currency_code' => $inv->getCurrencyCode(),
+                        ]
+                    );
+                    $totalImported++;
+                }
+
+                $page++;
+                // Safety cap to avoid unbounded loops
+                if ($page > 200) {
+                    break;
+                }
+            } while (true);
+
+            $redirect = $request->input('redirect');
+            if ($redirect === 'rfm') {
+                return redirect()->route('rfm.index')
+                    ->with('status', "Resynced local DB for the last 12 months (all statuses). Imported $totalImported invoices.");
+            }
+            return redirect()->route('xero.debug')
+                ->with('status', "Resynced local DB for the last 12 months (all statuses). Imported $totalImported invoices.");
+        } catch (\Throwable $e) {
+            Log::error('Xero import 12m error: ' . $e->getMessage(), ['exception' => $e]);
+            return redirect()->route('xero.debug')->with('xero_error', 'Import error: ' . $e->getMessage());
         }
     }
 }

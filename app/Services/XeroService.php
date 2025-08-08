@@ -11,7 +11,7 @@ use XeroAPI\XeroPHP\Configuration;
 
 class XeroService
 {
-    private function getScopes(): string
+    public function getScopes(): string
     {
         $scopes = (string) Config::get('services.xero.scopes', 'openid profile email accounting.transactions.read offline_access');
         // Ensure space-delimited (Xero expects space-delimited in OAuth URL)
